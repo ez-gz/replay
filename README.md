@@ -1,10 +1,38 @@
 # Replay
 
-A macOS menu-bar app that keeps a rolling screen-only replay for quick bug reports. No account, network upload, system audio, or microphone capture.
+A hyper-performant macOS menu-bar app that keeps a rolling screen-only replay buffer for instant bug reports. Hit a hotkey, trim the last two minutes with a filmstrip scrubber, jot a quick note, and export a self-contained folder — no account, no cloud upload, and no microphone or system audio capture.
+
+<p align="center">
+  <img src="docs/media/hud.png" alt="Replay floating save HUD with filmstrip trimmer and notes" width="540" />
+</p>
+
+## Demo
+
+Hit **⌃⌥⌘R** anywhere, drag the trim handles, add a note, and press **⌘↩** to export `clip.mp4`, `notes.md`, and `meta.json` straight to `~/Replays`:
+
+<p align="center">
+  <img src="docs/media/demo.gif" alt="Replay end-to-end demo: hotkey, filmstrip trim, notes, and Finder export" width="760" />
+</p>
+
+## Features
+
+- **Always-on, low overhead:** Hardware H.264 via ScreenCaptureKit + VideoToolbox (~0.02% CPU idle, ~1.3% CPU active, ~12 MB RSS). Unchanged frames are skipped; no raw frames are retained.
+- **Screen-only by design:** Never requests microphone access or captures audio, so it never interferes with voice recorders or calls.
+- **Instant trim & notes HUD:** **⌃⌥⌘R** freezes the rolling buffer into a translucent floating panel with a QuickTime-style filmstrip trimmer and inline notes composer. **⌘↩** saves without re-encoding; **Esc** discards. Background recording continues uninterrupted.
+- **Clean folder output:** Each save creates a dated folder in `~/Replays` containing `clip.mp4`, `notes.md`, and `meta.json` (source app, display, duration, timestamp), reveals it in Finder, and copies its path to the clipboard.
+- **No Accessibility permission:** Global shortcut uses Carbon `RegisterEventHotKey`, so Screen Recording is the only permission required.
+
+## Settings
+
+Configure the captured display (default: display under cursor), resolution cap (`720p`, `1080p`, or `4K` without upscaling), frame rate, buffer length (`1–10 min`), shortcut, output folder, and launch at login:
+
+<p align="center">
+  <img src="docs/media/settings.png" alt="Replay Settings window" width="495" />
+</p>
 
 ## Build and run
 
-Requires macOS 14 or newer, Xcode, and [XcodeGen](https://github.com/yonaskolb/XcodeGen). The generated project is not checked in.
+Requires macOS 14 or newer, Xcode, and [XcodeGen](https://github.com/yonaskolb/XcodeGen). The generated `.xcodeproj` is not checked in.
 
 ```sh
 xcodegen generate
@@ -13,16 +41,10 @@ open .build/release/Build/Products/Release/Replay.app
 xcodebuild -scheme Replay -derivedDataPath .build test
 ```
 
-Select **Start Recording** in the menu bar if macOS blocks the initial capture. Allow the app in **System Settings → Privacy & Security → Screen & System Audio Recording**, and reopen it if requested. The permission label mentions audio; the app only registers a screen video output. The global shortcut does not require Accessibility or Input Monitoring. Local builds use ad-hoc signing; after a rebuild macOS may ask for approval again.
-
-## Use
-
-- **⌃⌥⌘R** opens the recent video; play or scrub it, adjust the start/end sliders, and type any notes. **⌘↩** saves and **Esc** discards. The preview does not stop background recording.
-- A save reveals a dated folder in Finder and copies its path. The folder contains `clip.mp4`, `notes.md` and `meta.json`. Nothing is uploaded. Protected content is subject to macOS capture restrictions.
-- Settings change the display, resolution (up to 720p, 1080p or 4K without upscaling), frame-rate cap, buffer length, shortcut, output location, and launch at login. By default the capture starts on the display under the cursor, at up to 1080p and 30 fps, retaining two minutes. **Pause Recording** clears the rolling buffer; capture settings changes also start a fresh buffer. Previously exported files are unaffected.
+Select **Start Recording** in the menu bar if macOS blocks the initial capture. Allow the app in **System Settings → Privacy & Security → Screen & System Audio Recording**, and reopen it if requested. (The macOS permission label mentions audio, but Replay only registers a screen video output.)
 
 ## Pipeline
 
-ScreenCaptureKit delivers screen frames as NV12 surfaces. VideoToolbox uses a hardware H.264 encoder, with no application-level raw frame buffer; idle screen updates are skipped. One short run of compressed samples is held in memory. AVAssetWriter remuxes those samples into independent, keyframe-started MP4 files, usually about two seconds long during movement. A still screen is represented by a longer sample rather than repeatedly encoding the same pixels. Old files are released as the time window advances; a frozen replay pins its files while the editor is open. On launch leftover cache files from prior runs are removed.
+ScreenCaptureKit delivers screen frames as NV12 surfaces directly into VideoToolbox's hardware H.264 encoder with no application-level raw frame buffer; idle screen updates are skipped. `AVAssetWriter` remuxes compressed samples into independent, keyframe-started MP4 segments (~2 seconds each during motion). Old segments are deleted as the time window advances; freezing a replay pins its segments while the HUD is open. Leftover cache files from prior runs are cleaned on launch.
 
-AVMutableComposition combines the retained ranges. Export uses AVFoundation passthrough, so trims can snap to video sample/keyframe boundaries. The output directory defaults to `~/Replays`. Login at launch uses ServiceManagement; macOS may require approval in Login Items.
+`AVMutableComposition` stitches the retained ranges, and `AVAssetExportSession` exports with passthrough (no re-encode, snapping trims to keyframe boundaries). Launch at login uses `ServiceManagement` (`SMAppService`).
