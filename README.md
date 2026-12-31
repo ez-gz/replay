@@ -18,7 +18,7 @@ Hit **⌃⌥⌘R** anywhere, drag the trim handles, add a note, and press **⌘�
 
 - **Always-on, low overhead:** Hardware H.264 via ScreenCaptureKit + VideoToolbox (~0.02% CPU idle, ~1.3% CPU active, ~12 MB RSS). Unchanged frames are skipped; no raw frames are retained.
 - **Screen-only by design:** Never requests microphone access or captures audio, so it never interferes with voice recorders or calls.
-- **Instant trim & notes HUD:** **⌃⌥⌘R** freezes the rolling buffer into a translucent floating panel with a QuickTime-style filmstrip trimmer and inline notes composer. **⌘↩** saves without re-encoding; **Esc** discards. Background recording continues uninterrupted.
+- **Instant trim, split & stitch HUD:** **⌃⌥⌘R** freezes the rolling buffer into a resizable dark-glass floating editor with a multi-clip filmstrip timeline. Trim handles adjust any clip, **⌘B** splits at the playhead, **⌘⌫** cuts out a middle section (or click a cut section to restore it), and playback + **⌘↩** export instantly stitch the kept clips with zero re-encoding. **Esc** discards; background recording continues uninterrupted.
 - **Clean folder output:** Each save creates a dated folder in `~/Replays` containing `clip.mp4`, `notes.md`, and `meta.json` (source app, display, duration, timestamp), reveals it in Finder, and copies its path to the clipboard.
 - **No Accessibility permission:** Global shortcut uses Carbon `RegisterEventHotKey`, so Screen Recording is the only permission required.
 

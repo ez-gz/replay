@@ -32,6 +32,32 @@ final class ReplayPipelineTests: XCTestCase {
         XCTAssertNotNil(meta["created"])
     }
 
+    func testSplitAndCutMiddleStitchesAndExportsVideoOnly() async throws {
+        let fixture = try EncoderFixture()
+        let samples = try await fixture.samples(at: [0, 1, 2, 3, 4, 5])
+        let replay = try await freeze(samples, at: 6)
+        let prepared = try await PreparedReplay.prepare(replay)
+        XCTAssertEqual(prepared.duration, 6, accuracy: 0.01)
+
+        // Keep [0...1.5] and [4.0...5.5], cutting out the middle [1.5...4.0]
+        let stitched = try await prepared.stitchedComposition(keeping: [0.0...1.5, 4.0...5.5])
+        XCTAssertEqual(stitched.duration.seconds, 3.0, accuracy: 0.05)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let output = try await prepared.save(ranges: [0.0...1.5, 4.0...5.5], notes: "Cut out the loading spinner", root: root)
+        let movie = AVURLAsset(url: output.appendingPathComponent("clip.mp4"))
+        let video = try await movie.loadTracks(withMediaType: .video)
+        let audio = try await movie.loadTracks(withMediaType: .audio)
+        let duration = try await movie.load(.duration).seconds
+        XCTAssertEqual(video.count, 1)
+        XCTAssertTrue(audio.isEmpty)
+        XCTAssertEqual(duration, 3.0, accuracy: 1.0)
+        let generator = AVAssetImageGenerator(asset: movie)
+        _ = try await generator.image(at: CMTime(seconds: duration / 2, preferredTimescale: 600))
+        XCTAssertEqual(try String(contentsOf: output.appendingPathComponent("notes.md"), encoding: .utf8), "Cut out the loading spinner")
+    }
+
     func testRetentionCutsIntoAStillSegment() async throws {
         let fixture = try EncoderFixture()
         let samples = try await fixture.samples(at: [0, 2, 4])

@@ -2,20 +2,37 @@ import AVFoundation
 import AppKit
 import SwiftUI
 
+struct TimelineClip: Identifiable, Equatable {
+    let id: UUID
+    var start: Double
+    var end: Double
+    var isCut: Bool = false
+
+    init(id: UUID = UUID(), start: Double, end: Double, isCut: Bool = false) {
+        self.id = id
+        self.start = start
+        self.end = end
+        self.isCut = isCut
+    }
+
+    var duration: Double { max(0, end - start) }
+}
+
 @MainActor
 final class ReplayPanel: NSPanel {
     private let dismiss: () -> Void
 
     init(replay: PreparedReplay, output: @escaping () -> URL, dismiss: @escaping () -> Void) {
         self.dismiss = dismiss
-        let width: CGFloat = 540
-        let height: CGFloat = 548
+        let width: CGFloat = 620
+        let height: CGFloat = 600
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-            styleMask: [.borderless],
+            styleMask: [.borderless, .resizable],
             backing: .buffered,
             defer: false
         )
+        appearance = NSAppearance(named: .darkAqua)
         level = .floating
         isFloatingPanel = true
         hidesOnDeactivate = false
@@ -24,6 +41,8 @@ final class ReplayPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = true
         isMovableByWindowBackground = false
+        minSize = NSSize(width: 480, height: 480)
+        maxSize = NSSize(width: 1280, height: 980)
         collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
 
         let rootView = ReplayEditor(replay: replay, output: output, dismiss: dismiss)
@@ -35,7 +54,7 @@ final class ReplayPanel: NSPanel {
         let cursor = NSEvent.mouseLocation
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main {
             let bounds = screen.visibleFrame
-            setFrameOrigin(NSPoint(x: bounds.maxX - width - 20, y: bounds.maxY - height - 20))
+            setFrameOrigin(NSPoint(x: bounds.maxX - width - 24, y: bounds.maxY - height - 24))
         }
     }
 
@@ -54,8 +73,9 @@ private struct ReplayEditor: View {
     let dismiss: () -> Void
 
     @State private var player: AVPlayer
-    @State private var start: Double = 0
-    @State private var end: Double
+    @State private var clips: [TimelineClip]
+    @State private var selectedClipID: UUID?
+    @State private var history: [[TimelineClip]] = []
     @State private var currentTime: Double = 0
     @State private var isPlaying = false
     @State private var hoveringVideo = false
@@ -75,21 +95,66 @@ private struct ReplayEditor: View {
         let player = AVPlayer(playerItem: item)
         player.actionAtItemEnd = .pause
         _player = State(initialValue: player)
-        _end = State(initialValue: replay.duration)
+        let initialClip = TimelineClip(start: 0, end: replay.duration)
+        _clips = State(initialValue: [initialClip])
+        _selectedClipID = State(initialValue: initialClip.id)
     }
 
-    private var minimumSelection: Double { min(0.25, replay.duration) }
-    private var selectedDuration: Double { max(0, end - start) }
+    private var minimumClipDuration: Double { min(0.3, replay.duration) }
+    private var keptClips: [TimelineClip] { clips.filter { !$0.isCut } }
+    private var cutCount: Int { clips.filter(\.isCut).count }
+    private var stitchedDuration: Double { keptClips.reduce(0) { $0 + $1.duration } }
+
+    private var activeClip: TimelineClip? {
+        if let selectedClipID, let match = clips.first(where: { $0.id == selectedClipID }) {
+            return match
+        }
+        return clip(at: currentTime) ?? keptClips.first
+    }
+
+    private var canSplitAtPlayhead: Bool {
+        guard let target = clip(at: currentTime), !target.isCut else { return false }
+        return (currentTime - target.start) >= minimumClipDuration &&
+               (target.end - currentTime) >= minimumClipDuration
+    }
+
+    private var canToggleCutOnActive: Bool {
+        guard let active = activeClip else { return false }
+        if active.isCut { return true }
+        return keptClips.count > 1
+    }
+
+    private var stitchedCurrentTime: Double {
+        var elapsed = 0.0
+        for clip in keptClips {
+            if currentTime < clip.start {
+                return elapsed
+            }
+            if currentTime <= clip.end {
+                return elapsed + (currentTime - clip.start)
+            }
+            elapsed += clip.duration
+        }
+        return elapsed
+    }
 
     var body: some View {
         ZStack {
             VisualEffectBackdrop(material: .hudWindow, blendingMode: .behindWindow)
-            Color(nsColor: .windowBackgroundColor).opacity(0.42)
+            LinearGradient(
+                colors: [
+                    Color(white: 0.11).opacity(0.76),
+                    Color(white: 0.06).opacity(0.84)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
 
-            VStack(alignment: .leading, spacing: 13) {
+            VStack(alignment: .leading, spacing: 14) {
                 header
                 videoStage
-                trimSection
+                editorToolbar
+                timelineSection
                 notesComposer
                 if let failure {
                     HStack(spacing: 6) {
@@ -99,25 +164,36 @@ private struct ReplayEditor: View {
                             .font(.system(size: 11.5))
                             .lineLimit(2)
                     }
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.42))
                 }
                 footer
             }
-            .padding(16)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
         }
-        .frame(width: 540, height: 548)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .frame(minWidth: 480, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.5), Color.primary.opacity(0.14)],
+                        colors: [
+                            Color.white.opacity(0.28),
+                            Color.white.opacity(0.08),
+                            Color.white.opacity(0.04)
+                        ],
                         startPoint: .top,
                         endPoint: .bottom
                     ),
                     lineWidth: 1
                 )
         )
+        .overlay(alignment: .bottomTrailing) {
+            ResizeCornerGrip()
+                .padding(7)
+                .allowsHitTesting(false)
+        }
+        .preferredColorScheme(.dark)
         .disabled(saving)
         .onAppear {
             attachTimeObserver()
@@ -133,44 +209,55 @@ private struct ReplayEditor: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 7) {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Circle()
-                    .fill(Color.red)
+                    .fill(Color(red: 1.0, green: 0.27, blue: 0.23))
                     .frame(width: 8, height: 8)
-                    .shadow(color: .red.opacity(0.45), radius: 3)
-                Text("Save Replay")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .shadow(color: Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.65), radius: 5)
+                Text("Replay")
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
             }
 
             if let sourceApp = replay.frozen.sourceApp, !sourceApp.isEmpty {
                 Text(sourceApp)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Color.primary.opacity(0.065), in: Capsule())
+                    .foregroundStyle(.white.opacity(0.72))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.09), in: Capsule())
             }
 
             Spacer()
 
-            Text(formatDuration(selectedDuration))
-                .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.primary.opacity(0.055), in: Capsule())
+            HStack(spacing: 6) {
+                if cutCount > 0 {
+                    Label("\(keptClips.count) stitched", systemImage: "film.stack")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color(red: 0.98, green: 0.80, blue: 0.18))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color(red: 0.98, green: 0.80, blue: 0.18).opacity(0.14), in: Capsule())
+                }
+
+                Text(formatDuration(stitchedDuration))
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.88))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Color.white.opacity(0.1), in: Capsule())
+            }
 
             Button(action: dismiss) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(hoveringClose ? .primary : .secondary)
-                    .frame(width: 22, height: 22)
+                    .foregroundStyle(hoveringClose ? .white : .white.opacity(0.65))
+                    .frame(width: 24, height: 24)
                     .background(
                         Circle()
-                            .fill(Color.primary.opacity(hoveringClose ? 0.12 : 0.06))
+                            .fill(Color.white.opacity(hoveringClose ? 0.18 : 0.09))
                     )
             }
             .buttonStyle(.plain)
@@ -191,107 +278,198 @@ private struct ReplayEditor: View {
             if !isPlaying || hoveringVideo {
                 Button(action: togglePlayback) {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(.white)
                         .offset(x: isPlaying ? 0 : 1.5)
-                        .frame(width: 46, height: 46)
+                        .frame(width: 52, height: 52)
                         .background(
                             ZStack {
                                 Circle().fill(.ultraThinMaterial)
-                                Circle().fill(Color.black.opacity(0.38))
+                                Circle().fill(Color.black.opacity(0.32))
                             }
                         )
                         .overlay(
                             Circle()
-                                .strokeBorder(Color.white.opacity(0.3), lineWidth: 0.75)
+                                .strokeBorder(Color.white.opacity(0.32), lineWidth: 0.85)
                         )
-                        .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
+                        .shadow(color: .black.opacity(0.45), radius: 14, y: 5)
                 }
                 .buttonStyle(.plain)
-                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                .transition(.opacity.combined(with: .scale(scale: 0.9)))
                 .accessibilityLabel(isPlaying ? "Pause" : "Play")
             }
 
             VStack {
                 Spacer()
                 HStack {
+                    if let active = clip(at: currentTime), active.isCut {
+                        Label("Cut section", systemImage: "scissors")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
+                            .padding(10)
+                    }
                     Spacer()
-                    Text("\(formatTimestamp(currentTime)) / \(formatTimestamp(replay.duration))")
-                        .font(.system(size: 10.5, weight: .medium))
+                    Text("\(formatTimestamp(stitchedCurrentTime)) / \(formatTimestamp(stitchedDuration))")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(.white.opacity(0.92))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(Color.black.opacity(0.58), in: Capsule())
+                        .foregroundStyle(.white.opacity(0.95))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(Color.black.opacity(0.55))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
+                        )
                         .padding(10)
                 }
             }
             .allowsHitTesting(false)
         }
-        .frame(height: 276)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .frame(minHeight: 200, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
         )
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.16)) { hoveringVideo = hovering }
         }
     }
 
-    private var trimSection: some View {
+    private var editorToolbar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 3) {
+                ToolbarPillButton(
+                    icon: isPlaying ? "pause.fill" : "play.fill",
+                    label: isPlaying ? "Pause" : "Preview",
+                    shortcut: nil,
+                    tint: .white,
+                    isDisabled: false,
+                    action: togglePlayback
+                )
+
+                Divider()
+                    .frame(height: 14)
+                    .background(Color.white.opacity(0.16))
+                    .padding(.horizontal, 2)
+
+                ToolbarPillButton(
+                    icon: "scissors",
+                    label: "Split",
+                    shortcut: "⌘B",
+                    tint: Color(red: 0.98, green: 0.80, blue: 0.18),
+                    isDisabled: !canSplitAtPlayhead,
+                    action: splitAtPlayhead
+                )
+                .keyboardShortcut("b", modifiers: .command)
+
+                let isSelectedCut = activeClip?.isCut ?? false
+                ToolbarPillButton(
+                    icon: isSelectedCut ? "arrow.uturn.backward" : "trash",
+                    label: isSelectedCut ? "Restore" : "Cut Clip",
+                    shortcut: "⌘⌫",
+                    tint: isSelectedCut ? Color(red: 0.35, green: 0.85, blue: 0.55) : Color(red: 1.0, green: 0.42, blue: 0.42),
+                    isDisabled: !canToggleCutOnActive,
+                    action: toggleCutOnActiveClip
+                )
+                .keyboardShortcut(.delete, modifiers: .command)
+
+                if !history.isEmpty {
+                    Divider()
+                        .frame(height: 14)
+                        .background(Color.white.opacity(0.16))
+                        .padding(.horizontal, 2)
+
+                    ToolbarPillButton(
+                        icon: "arrow.uturn.backward.circle",
+                        label: "Undo",
+                        shortcut: nil,
+                        tint: .white.opacity(0.85),
+                        isDisabled: false,
+                        action: undoEdit
+                    )
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(Color.white.opacity(0.08))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75))
+            )
+
+            Spacer()
+
+            Text(clips.count > 1 ? "Click a clip to trim or cut" : "Split to cut out the middle")
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(.white.opacity(0.45))
+                .lineLimit(1)
+        }
+    }
+
+    private var timelineSection: some View {
         VStack(spacing: 6) {
-            FilmstripTrimmer(
+            MultiClipFilmstrip(
                 duration: replay.duration,
-                minimumSelection: minimumSelection,
+                minimumClipDuration: minimumClipDuration,
                 thumbnails: thumbnails,
-                start: $start,
-                end: $end,
+                clips: $clips,
+                selectedClipID: $selectedClipID,
                 currentTime: $currentTime,
+                onBeginEdit: { pushHistory() },
                 onScrub: { target in
                     pausePlayback()
                     seek(to: target)
+                },
+                onToggleCut: { clipID in
+                    toggleCut(clipID: clipID)
                 }
             )
-            .frame(height: 46)
+            .frame(height: 60)
 
             HStack {
-                Text("In \(formatTimestamp(start))")
-                    .font(.system(size: 11, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-
-                Spacer()
-
-                Button(action: togglePlayback) {
-                    HStack(spacing: 4) {
-                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(isPlaying ? "Playing" : "Preview")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(.secondary)
+                if let first = keptClips.first {
+                    Text("In \(formatTimestamp(first.start))")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.5))
                 }
-                .buttonStyle(.plain)
-
                 Spacer()
-
-                Text("Out \(formatTimestamp(end))")
-                    .font(.system(size: 11, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                if cutCount > 0 {
+                    Text("\(cutCount) \(cutCount == 1 ? "cut" : "cuts") removed · instant stitch")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color(red: 0.98, green: 0.80, blue: 0.18).opacity(0.85))
+                } else {
+                    Text("Playhead \(formatTimestamp(currentTime))")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+                Spacer()
+                if let last = keptClips.last {
+                    Text("Out \(formatTimestamp(last.end))")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.5))
+                }
             }
-            .padding(.horizontal, 2)
+            .padding(.horizontal, 3)
         }
     }
 
     private var notesComposer: some View {
         ZStack(alignment: .topLeading) {
             if notes.isEmpty {
-                Text("Add a note about what happened…")
+                Text("Describe the bug or friction…")
                     .font(.system(size: 13))
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 11)
+                    .foregroundStyle(.white.opacity(0.32))
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 9)
                     .allowsHitTesting(false)
             }
@@ -299,20 +477,21 @@ private struct ReplayEditor: View {
             TextEditor(text: $notes)
                 .focused($notesFocused)
                 .font(.system(size: 13))
+                .foregroundStyle(.white)
                 .scrollContentBackground(.hidden)
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 7)
                 .padding(.vertical, 5)
                 .accessibilityLabel("Replay notes")
         }
-        .frame(height: 68)
+        .frame(height: 58)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.primary.opacity(0.045))
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(Color.white.opacity(0.065))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .strokeBorder(
-                    notesFocused ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.1),
+                    notesFocused ? Color(red: 0.25, green: 0.62, blue: 1.0).opacity(0.75) : Color.white.opacity(0.11),
                     lineWidth: notesFocused ? 1.25 : 0.75
                 )
         )
@@ -328,7 +507,7 @@ private struct ReplayEditor: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(.white.opacity(0.55))
 
             Spacer()
 
@@ -340,41 +519,128 @@ private struct ReplayEditor: View {
             Button(action: dismiss) {
                 HStack(spacing: 5) {
                     Text("Discard")
+                        .font(.system(size: 12.5, weight: .medium))
                     Text("Esc")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.5))
                 }
-                .padding(.horizontal, 4)
+                .foregroundStyle(.white.opacity(0.88))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6.5)
+                .background(
+                    Capsule()
+                        .fill(Color.white.opacity(0.1))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75))
+                )
             }
+            .buttonStyle(.plain)
             .keyboardShortcut(.cancelAction)
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .controlSize(.regular)
 
             Button(action: save) {
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Text("Save")
-                        .fontWeight(.medium)
+                        .font(.system(size: 12.5, weight: .semibold))
                     Text("⌘↩")
                         .font(.system(size: 10.5, weight: .medium))
-                        .opacity(0.85)
+                        .opacity(0.82)
                 }
-                .padding(.horizontal, 6)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 6.5)
+                .background(
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.16, green: 0.56, blue: 1.0),
+                                    Color(red: 0.06, green: 0.44, blue: 0.96)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
+                )
+                .shadow(color: Color(red: 0.1, green: 0.5, blue: 1.0).opacity(0.35), radius: 8, y: 2)
             }
+            .buttonStyle(.plain)
             .keyboardShortcut(.return, modifiers: .command)
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .controlSize(.regular)
         }
     }
+
+    // MARK: - Editing Actions
+
+    private func pushHistory() {
+        history.append(clips)
+        if history.count > 30 {
+            history.removeFirst()
+        }
+    }
+
+    private func undoEdit() {
+        guard let previous = history.popLast() else { return }
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            clips = previous
+            if let selectedClipID, !clips.contains(where: { $0.id == selectedClipID }) {
+                self.selectedClipID = clips.first(where: { !$0.isCut })?.id
+            }
+        }
+    }
+
+    private func splitAtPlayhead() {
+        guard let index = clips.firstIndex(where: { !$0.isCut && currentTime >= $0.start + minimumClipDuration && currentTime <= $0.end - minimumClipDuration }) else {
+            return
+        }
+        pushHistory()
+        let original = clips[index]
+        let left = TimelineClip(start: original.start, end: currentTime, isCut: false)
+        let right = TimelineClip(start: currentTime, end: original.end, isCut: false)
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+            clips.replaceSubrange(index...index, with: [left, right])
+            selectedClipID = right.id
+        }
+    }
+
+    private func toggleCutOnActiveClip() {
+        guard let active = activeClip else { return }
+        toggleCut(clipID: active.id)
+    }
+
+    private func toggleCut(clipID: UUID) {
+        guard let index = clips.firstIndex(where: { $0.id == clipID }) else { return }
+        if !clips[index].isCut && keptClips.count <= 1 {
+            return
+        }
+        pushHistory()
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+            clips[index].isCut.toggle()
+            selectedClipID = clips[index].id
+        }
+        // If playhead is now inside a cut segment, snap smoothly to the next kept clip
+        if clips[index].isCut && currentTime >= clips[index].start && currentTime <= clips[index].end {
+            if let nextKept = keptClips.first(where: { $0.start >= clips[index].end - 0.001 }) ?? keptClips.first {
+                selectedClipID = nextKept.id
+                seek(to: nextKept.start)
+            }
+        }
+    }
+
+    private func clip(at time: Double) -> TimelineClip? {
+        keptClips.first(where: { time >= $0.start - 0.001 && time <= $0.end + 0.001 })
+            ?? clips.first(where: { time >= $0.start - 0.001 && time <= $0.end + 0.001 })
+    }
+
+    // MARK: - Playback & Instant-Stitch Skipping
 
     private func togglePlayback() {
         if isPlaying {
             pausePlayback()
         } else {
-            if currentTime < start || currentTime >= end - 0.05 {
-                currentTime = start
-                seek(to: start)
+            guard !keptClips.isEmpty else { return }
+            let inKept = keptClips.contains(where: { currentTime >= $0.start && currentTime < $0.end - 0.05 })
+            if !inKept {
+                let target = keptClips.first(where: { $0.start > currentTime })?.start ?? keptClips[0].start
+                seek(to: target)
             }
             player.play()
             withAnimation(.easeInOut(duration: 0.15)) { isPlaying = true }
@@ -400,17 +666,31 @@ private struct ReplayEditor: View {
 
     private func attachTimeObserver() {
         detachTimeObserver()
-        let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
+        let interval = CMTime(seconds: 1.0 / 60.0, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
             MainActor.assumeIsolated {
                 guard isPlaying else { return }
                 let seconds = time.seconds
                 guard seconds.isFinite else { return }
-                if seconds >= end {
-                    seek(to: start)
+                let kept = keptClips
+                guard !kept.isEmpty else {
+                    pausePlayback()
+                    return
+                }
+
+                // If currently inside a kept clip, keep playing smoothly
+                if let currentKept = kept.first(where: { seconds >= $0.start - 0.03 && seconds < $0.end - 0.02 }) {
+                    currentTime = min(max(seconds, currentKept.start), currentKept.end)
+                    return
+                }
+
+                // Otherwise instantly stitch-jump to the next kept clip (or loop to first)
+                if let nextKept = kept.first(where: { $0.start >= seconds - 0.03 }) {
+                    seek(to: nextKept.start)
                     player.play()
                 } else {
-                    currentTime = seconds
+                    seek(to: kept[0].start)
+                    player.play()
                 }
             }
         }
@@ -426,10 +706,10 @@ private struct ReplayEditor: View {
     private func loadThumbnails() async {
         let duration = replay.duration
         guard duration > 0 else { return }
-        let count = 12
+        let count = 14
         let generator = AVAssetImageGenerator(asset: replay.video)
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 160, height: 100)
+        generator.maximumSize = CGSize(width: 180, height: 112)
         let tolerance = CMTime(seconds: min(0.5, duration / Double(count)), preferredTimescale: 600)
         generator.requestedTimeToleranceBefore = tolerance
         generator.requestedTimeToleranceAfter = tolerance
@@ -453,12 +733,17 @@ private struct ReplayEditor: View {
     }
 
     private func save() {
+        let ranges = keptClips.map { $0.start...$0.end }
+        guard !ranges.isEmpty else {
+            failure = "Keep at least one clip segment before saving."
+            return
+        }
         saving = true
         failure = nil
         pausePlayback()
         Task {
             do {
-                let folder = try await replay.save(start: start, end: end, notes: notes, root: output())
+                let folder = try await replay.save(ranges: ranges, notes: notes, root: output())
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(folder.path, forType: .string)
                 NSWorkspace.shared.activateFileViewerSelecting([folder])
@@ -500,24 +785,64 @@ private struct ReplayEditor: View {
     }
 }
 
-private struct FilmstripTrimmer: View {
+private struct ToolbarPillButton: View {
+    let icon: String
+    let label: String
+    let shortcut: String?
+    let tint: Color
+    let isDisabled: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isDisabled ? .white.opacity(0.28) : tint)
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isDisabled ? .white.opacity(0.28) : .white.opacity(0.92))
+                if let shortcut {
+                    Text(shortcut)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(isDisabled ? 0.18 : 0.42))
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(hovering && !isDisabled ? Color.white.opacity(0.12) : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct MultiClipFilmstrip: View {
     let duration: Double
-    let minimumSelection: Double
+    let minimumClipDuration: Double
     let thumbnails: [NSImage]
-    @Binding var start: Double
-    @Binding var end: Double
+    @Binding var clips: [TimelineClip]
+    @Binding var selectedClipID: UUID?
     @Binding var currentTime: Double
+    let onBeginEdit: () -> Void
     let onScrub: (Double) -> Void
+    let onToggleCut: (UUID) -> Void
 
     private let handleWidth: CGFloat = 13
     private let railThickness: CGFloat = 3
-    private let accentColor = Color(red: 0.96, green: 0.76, blue: 0.12)
+    private let accentColor = Color(red: 0.98, green: 0.80, blue: 0.18)
 
     @State private var dragMode: DragMode?
 
     private enum DragMode {
-        case leftHandle
-        case rightHandle
+        case leftHandle(UUID)
+        case rightHandle(UUID)
         case playhead
     }
 
@@ -526,117 +851,205 @@ private struct FilmstripTrimmer: View {
             let totalWidth = max(geo.size.width, 1)
             let trackWidth = max(totalWidth - handleWidth * 2, 1)
             let safeDuration = max(duration, 0.001)
-
-            let startRatio = CGFloat(min(max(start / safeDuration, 0), 1))
-            let endRatio = CGFloat(min(max(end / safeDuration, 0), 1))
+            let stripHeight = geo.size.height - 8
             let playheadRatio = CGFloat(min(max(currentTime / safeDuration, 0), 1))
-
-            let leftX = startRatio * trackWidth
-            let rightX = handleWidth + endRatio * trackWidth
-            let selectionWidth = max(rightX - (leftX + handleWidth), 0)
             let playheadX = handleWidth + playheadRatio * trackWidth
 
             ZStack(alignment: .leading) {
-                // Filmstrip thumbnail track
+                // Base filmstrip thumbnail track
                 ZStack {
-                    Color.black.opacity(0.28)
+                    Color.black.opacity(0.55)
                     if !thumbnails.isEmpty {
                         HStack(spacing: 0) {
                             ForEach(Array(thumbnails.enumerated()), id: \.offset) { _, image in
                                 Image(nsImage: image)
                                     .resizable()
                                     .aspectRatio(contentMode: .fill)
-                                    .frame(width: totalWidth / CGFloat(thumbnails.count), height: geo.size.height - 6)
+                                    .frame(width: totalWidth / CGFloat(thumbnails.count), height: stripHeight)
                                     .clipped()
                             }
                         }
                     }
                 }
-                .frame(width: totalWidth, height: geo.size.height - 6)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .frame(width: totalWidth, height: stripHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
                 )
 
-                // Dimmed excluded regions
-                HStack(spacing: 0) {
-                    Color.black.opacity(0.56)
-                        .frame(width: leftX + handleWidth * 0.5)
-                    Spacer(minLength: 0)
-                    Color.black.opacity(0.56)
-                        .frame(width: max(0, totalWidth - (rightX + handleWidth * 0.5)))
-                }
-                .frame(width: totalWidth, height: geo.size.height - 6)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .allowsHitTesting(false)
+                // Darken the whole strip slightly so active clips pop cleanly
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.black.opacity(0.58))
+                    .frame(width: totalWidth, height: stripHeight)
 
-                // Top & bottom trim rails
+                // Render each clip segment on top of the filmstrip
+                ForEach(clips) { clip in
+                    let isSelected = clip.id == selectedClipID
+                    let startX = handleWidth + CGFloat(clip.start / safeDuration) * trackWidth
+                    let endX = handleWidth + CGFloat(clip.end / safeDuration) * trackWidth
+                    let clipWidth = max(endX - startX, 2)
+                    let gap: CGFloat = clips.count > 1 ? 2 : 0
+
+                    if clip.isCut {
+                        // Cut-out segment: dark translucent with subtle red tint & restore pill
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(red: 0.16, green: 0.05, blue: 0.06).opacity(0.84))
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(
+                                    Color(red: 1.0, green: 0.40, blue: 0.40).opacity(isSelected ? 0.75 : 0.35),
+                                    style: StrokeStyle(lineWidth: isSelected ? 1.5 : 1, dash: [4, 3])
+                                )
+                            if clipWidth >= 34 {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    if clipWidth >= 64 {
+                                        Text("Cut")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                }
+                                .foregroundStyle(Color(red: 1.0, green: 0.52, blue: 0.52))
+                            }
+                        }
+                        .frame(width: max(clipWidth - gap, 2), height: stripHeight)
+                        .offset(x: startX + gap / 2)
+                    } else {
+                        // Kept segment: crystal-clear thumbnails revealed + golden iOS trim chrome
+                        let innerX = startX + gap / 2
+                        let innerW = max(clipWidth - gap, 2)
+
+                        // Reveal bright thumbnails inside kept segment
+                        ZStack {
+                            if !thumbnails.isEmpty {
+                                HStack(spacing: 0) {
+                                    ForEach(Array(thumbnails.enumerated()), id: \.offset) { _, image in
+                                        Image(nsImage: image)
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fill)
+                                            .frame(width: totalWidth / CGFloat(thumbnails.count), height: stripHeight)
+                                            .clipped()
+                                    }
+                                }
+                                .frame(width: totalWidth, height: stripHeight)
+                                .offset(x: -innerX + (totalWidth - innerW) / 2)
+                            }
+                        }
+                        .frame(width: innerW, height: stripHeight)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(
+                                    isSelected ? accentColor : accentColor.opacity(0.6),
+                                    lineWidth: isSelected ? railThickness : 1.5
+                                )
+                        )
+                        .offset(x: innerX)
+
+                        // Tactile golden trim handles on the selected kept clip
+                        if isSelected {
+                            let leftHandleX = max(0, startX - handleWidth)
+                            let rightHandleX = min(totalWidth - handleWidth, endX)
+
+                            // Left handle
+                            TrimHandleView(accentColor: accentColor, isLeft: true)
+                                .frame(width: handleWidth, height: stripHeight)
+                                .offset(x: leftHandleX)
+
+                            // Right handle
+                            TrimHandleView(accentColor: accentColor, isLeft: false)
+                                .frame(width: handleWidth, height: stripHeight)
+                                .offset(x: rightHandleX)
+                        }
+                    }
+                }
+
+                // Glowing pure-white iOS playhead
                 VStack(spacing: 0) {
-                    Rectangle().fill(accentColor).frame(height: railThickness)
-                    Spacer()
-                    Rectangle().fill(accentColor).frame(height: railThickness)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 7, height: 7)
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: 2.5, height: geo.size.height - 7)
                 }
-                .frame(width: selectionWidth + handleWidth, height: geo.size.height - 6)
-                .offset(x: leftX + handleWidth * 0.5)
+                .shadow(color: .black.opacity(0.65), radius: 3, y: 1)
+                .offset(x: playheadX - 3.5)
                 .allowsHitTesting(false)
-
-                // Left trim handle
-                TrimHandle(isLeading: true, color: accentColor)
-                    .frame(width: handleWidth, height: geo.size.height - 6)
-                    .offset(x: leftX)
-                    .accessibilityLabel("Trim start")
-
-                // Right trim handle
-                TrimHandle(isLeading: false, color: accentColor)
-                    .frame(width: handleWidth, height: geo.size.height - 6)
-                    .offset(x: rightX)
-                    .accessibilityLabel("Trim end")
-
-                // Playhead needle
-                Capsule()
-                    .fill(Color.white)
-                    .frame(width: 3, height: geo.size.height)
-                    .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
-                    .offset(x: playheadX - 1.5)
-                    .allowsHitTesting(false)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         let x = value.location.x
                         if dragMode == nil {
-                            let distLeft = abs(x - (leftX + handleWidth / 2))
-                            let distRight = abs(x - (rightX + handleWidth / 2))
-                            let hitRadius: CGFloat = 18
-                            if distLeft <= hitRadius && distLeft <= distRight {
-                                dragMode = .leftHandle
-                            } else if distRight <= hitRadius {
-                                dragMode = .rightHandle
+                            if let selectedID = selectedClipID,
+                               let selected = clips.first(where: { $0.id == selectedID && !$0.isCut }) {
+                                let startX = handleWidth + CGFloat(selected.start / safeDuration) * trackWidth
+                                let endX = handleWidth + CGFloat(selected.end / safeDuration) * trackWidth
+                                let leftCenter = max(handleWidth / 2, startX - handleWidth / 2)
+                                let rightCenter = min(totalWidth - handleWidth / 2, endX + handleWidth / 2)
+                                let distLeft = abs(x - leftCenter)
+                                let distRight = abs(x - rightCenter)
+                                let hitRadius: CGFloat = 18
+
+                                if distLeft <= hitRadius && distLeft <= distRight {
+                                    onBeginEdit()
+                                    dragMode = .leftHandle(selectedID)
+                                } else if distRight <= hitRadius {
+                                    onBeginEdit()
+                                    dragMode = .rightHandle(selectedID)
+                                } else {
+                                    dragMode = .playhead
+                                }
                             } else {
                                 dragMode = .playhead
                             }
                         }
 
                         let normalized = Double(min(max((x - handleWidth) / trackWidth, 0), 1))
-                        let time = normalized * safeDuration
+                        let time = normalized * duration
 
                         switch dragMode {
-                        case .leftHandle:
-                            let clamped = min(max(0, time), max(0, end - minimumSelection))
-                            start = clamped
+                        case .leftHandle(let id):
+                            guard let idx = clips.firstIndex(where: { $0.id == id }) else { return }
+                            let lowerBound = idx > 0 ? clips[idx - 1].end : 0
+                            let upperBound = clips[idx].end - minimumClipDuration
+                            let clamped = min(max(time, lowerBound), upperBound)
+                            clips[idx].start = clamped
                             onScrub(clamped)
-                        case .rightHandle:
-                            let clamped = max(min(duration, time), min(duration, start + minimumSelection))
-                            end = clamped
+                        case .rightHandle(let id):
+                            guard let idx = clips.firstIndex(where: { $0.id == id }) else { return }
+                            let lowerBound = clips[idx].start + minimumClipDuration
+                            let upperBound = idx + 1 < clips.count ? clips[idx + 1].start : duration
+                            let clamped = min(max(time, lowerBound), upperBound)
+                            clips[idx].end = clamped
                             onScrub(clamped)
                         case .playhead, .none:
-                            let clamped = min(max(time, start), end)
-                            onScrub(clamped)
+                            if let tapped = clips.first(where: { time >= $0.start && time <= $0.end }) {
+                                if value.translation.width == 0 && tapped.isCut {
+                                    // Tap on a cut clip selects it so user can restore cleanly
+                                    selectedClipID = tapped.id
+                                } else {
+                                    selectedClipID = tapped.id
+                                }
+                            }
+                            onScrub(time)
                         }
                     }
-                    .onEnded { _ in
+                    .onEnded { value in
+                        let wasClick = abs(value.translation.width) < 3 && abs(value.translation.height) < 3
+                        if wasClick, case .playhead = dragMode {
+                            let normalized = Double(min(max((value.location.x - handleWidth) / trackWidth, 0), 1))
+                            let time = normalized * duration
+                            if let tapped = clips.first(where: { time >= $0.start && time <= $0.end }), tapped.isCut {
+                                // Single-click on a cut clip restores it immediately!
+                                onToggleCut(tapped.id)
+                            }
+                        }
                         dragMode = nil
                     }
             )
@@ -644,24 +1057,51 @@ private struct FilmstripTrimmer: View {
     }
 }
 
-private struct TrimHandle: View {
-    let isLeading: Bool
-    let color: Color
+private struct TrimHandleView: View {
+    let accentColor: Color
+    let isLeft: Bool
 
     var body: some View {
         ZStack {
             UnevenRoundedRectangle(
-                topLeadingRadius: isLeading ? 7 : 0,
-                bottomLeadingRadius: isLeading ? 7 : 0,
-                bottomTrailingRadius: isLeading ? 0 : 7,
-                topTrailingRadius: isLeading ? 0 : 7,
+                topLeadingRadius: isLeft ? 8 : 0,
+                bottomLeadingRadius: isLeft ? 8 : 0,
+                bottomTrailingRadius: isLeft ? 0 : 8,
+                topTrailingRadius: isLeft ? 0 : 8,
                 style: .continuous
             )
-            .fill(color)
+            .fill(accentColor)
 
             Capsule()
-                .fill(Color.black.opacity(0.55))
-                .frame(width: 2.5, height: 15)
+                .fill(Color.black.opacity(0.65))
+                .frame(width: 2.5, height: 18)
+        }
+        .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+    }
+}
+
+private struct ResizeCornerGrip: View {
+    var body: some View {
+        Canvas { context, size in
+            let stroke = Color.white.opacity(0.28)
+            for offset: CGFloat in [4, 8] {
+                var path = Path()
+                path.move(to: CGPoint(x: size.width - offset, y: size.height))
+                path.addLine(to: CGPoint(x: size.width, y: size.height - offset))
+                context.stroke(path, with: .color(stroke), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
+            }
+        }
+        .frame(width: 11, height: 11)
+    }
+}
+
+private struct WindowDragHandle: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ view: DragView, context: Context) {}
+
+    final class DragView: NSView {
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
         }
     }
 }
@@ -702,17 +1142,6 @@ private struct PlayerLayerSurface: NSViewRepresentable {
             CATransaction.setDisableActions(true)
             playerLayer.frame = bounds
             CATransaction.commit()
-        }
-    }
-}
-
-private struct WindowDragHandle: NSViewRepresentable {
-    func makeNSView(context: Context) -> DragView { DragView() }
-    func updateNSView(_ view: DragView, context: Context) {}
-
-    final class DragView: NSView {
-        override func mouseDown(with event: NSEvent) {
-            window?.performDrag(with: event)
         }
     }
 }
