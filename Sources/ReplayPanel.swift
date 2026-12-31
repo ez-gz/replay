@@ -839,6 +839,7 @@ private struct MultiClipFilmstrip: View {
     private let accentColor = Color(red: 0.98, green: 0.80, blue: 0.18)
 
     @State private var dragMode: DragMode?
+    @State private var didCommitDragHistory = false
 
     private enum DragMode {
         case leftHandle(UUID)
@@ -986,21 +987,20 @@ private struct MultiClipFilmstrip: View {
                     .onChanged { value in
                         let x = value.location.x
                         if dragMode == nil {
+                            didCommitDragHistory = false
                             if let selectedID = selectedClipID,
                                let selected = clips.first(where: { $0.id == selectedID && !$0.isCut }) {
                                 let startX = handleWidth + CGFloat(selected.start / safeDuration) * trackWidth
                                 let endX = handleWidth + CGFloat(selected.end / safeDuration) * trackWidth
-                                let leftCenter = max(handleWidth / 2, startX - handleWidth / 2)
-                                let rightCenter = min(totalWidth - handleWidth / 2, endX + handleWidth / 2)
-                                let distLeft = abs(x - leftCenter)
-                                let distRight = abs(x - rightCenter)
-                                let hitRadius: CGFloat = 18
+                                let leftHandleX = max(0, startX - handleWidth)
+                                let rightHandleX = min(totalWidth - handleWidth, endX)
+                                let hitSlop: CGFloat = 2
+                                let inLeft = x >= leftHandleX - hitSlop && x <= leftHandleX + handleWidth + hitSlop
+                                let inRight = x >= rightHandleX - hitSlop && x <= rightHandleX + handleWidth + hitSlop
 
-                                if distLeft <= hitRadius && distLeft <= distRight {
-                                    onBeginEdit()
+                                if inLeft && (!inRight || abs(x - (leftHandleX + handleWidth / 2)) <= abs(x - (rightHandleX + handleWidth / 2))) {
                                     dragMode = .leftHandle(selectedID)
-                                } else if distRight <= hitRadius {
-                                    onBeginEdit()
+                                } else if inRight {
                                     dragMode = .rightHandle(selectedID)
                                 } else {
                                     dragMode = .playhead
@@ -1015,14 +1015,24 @@ private struct MultiClipFilmstrip: View {
 
                         switch dragMode {
                         case .leftHandle(let id):
+                            guard abs(value.translation.width) >= 2 else { return }
                             guard let idx = clips.firstIndex(where: { $0.id == id }) else { return }
+                            if !didCommitDragHistory {
+                                onBeginEdit()
+                                didCommitDragHistory = true
+                            }
                             let lowerBound = idx > 0 ? clips[idx - 1].end : 0
                             let upperBound = clips[idx].end - minimumClipDuration
                             let clamped = min(max(time, lowerBound), upperBound)
                             clips[idx].start = clamped
                             onScrub(clamped)
                         case .rightHandle(let id):
+                            guard abs(value.translation.width) >= 2 else { return }
                             guard let idx = clips.firstIndex(where: { $0.id == id }) else { return }
+                            if !didCommitDragHistory {
+                                onBeginEdit()
+                                didCommitDragHistory = true
+                            }
                             let lowerBound = clips[idx].start + minimumClipDuration
                             let upperBound = idx + 1 < clips.count ? clips[idx + 1].start : duration
                             let clamped = min(max(time, lowerBound), upperBound)
@@ -1030,27 +1040,22 @@ private struct MultiClipFilmstrip: View {
                             onScrub(clamped)
                         case .playhead, .none:
                             if let tapped = clips.first(where: { time >= $0.start && time <= $0.end }) {
-                                if value.translation.width == 0 && tapped.isCut {
-                                    // Tap on a cut clip selects it so user can restore cleanly
-                                    selectedClipID = tapped.id
-                                } else {
-                                    selectedClipID = tapped.id
-                                }
+                                selectedClipID = tapped.id
                             }
                             onScrub(time)
                         }
                     }
                     .onEnded { value in
                         let wasClick = abs(value.translation.width) < 3 && abs(value.translation.height) < 3
-                        if wasClick, case .playhead = dragMode {
+                        if wasClick && !didCommitDragHistory {
                             let normalized = Double(min(max((value.location.x - handleWidth) / trackWidth, 0), 1))
                             let time = normalized * duration
                             if let tapped = clips.first(where: { time >= $0.start && time <= $0.end }), tapped.isCut {
-                                // Single-click on a cut clip restores it immediately!
                                 onToggleCut(tapped.id)
                             }
                         }
                         dragMode = nil
+                        didCommitDragHistory = false
                     }
             )
         }
